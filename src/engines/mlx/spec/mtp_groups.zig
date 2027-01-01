@@ -25,7 +25,7 @@ const groupKeepCount = @import("../batching/verdict.zig").groupKeepCount;
 const groupCtxMax = @import("../batching/verdict.zig").groupCtxMax;
 const groupAttendsPerSlot = @import("../batching/verdict.zig").groupAttendsPerSlot;
 const fillGroupPadWasteKvLens = @import("../batching/verdict.zig").fillGroupPadWasteKvLens;
-const runDecodeTick = @import("../decode.zig").runDecodeTick;
+const runDecodeRows = @import("../decode.zig").runDecodeRows;
 const runSingleDecodeTick = @import("../decode.zig").runSingleDecodeTick;
 const finishSlot = @import("../finish.zig").finishSlot;
 const Scheduler = @import("../scheduler.zig").Scheduler;
@@ -348,14 +348,36 @@ fn planProbe(
     return true;
 }
 
-/// The planner takes a request over once, starting it from the model's calibration.
+/// The planner takes a request over from its solo rounds, starting it from the model's calibration unless an earlier
+/// group already measured it.
 fn plannerOwn(xfm: *Transformer, gen: *Generator) void {
-    if (!gen.mtp_planner_owned) {
+    if (!gen.mtp_planner_owned and gen.mtp_planner_history.rounds == 0) {
         const seed = xfm.mtp_group_calibration.seed();
         gen.mtp_planner_history = seed.history;
         gen.mtp_planner_probes = seed.probes;
     }
     gen.mtp_planner_owned = true;
+}
+
+/// A request alone again returns to its solo rounds, which copy from the context and plan their own depth.
+/// True when this tick went to a plain step that captures the hidden those rounds draft from.
+fn plannerRelease(sch: *Scheduler, active: []*Slot) !bool {
+    const slot = active[0];
+    const gen = &slot.legacy_gen.?;
+    // Forced tokens left a serial exit: the solo round's own ramp drains the pipeline and captures the hidden.
+    if (gen.mtp_serial_exit == .none and gen.mtp_hidden_stale) {
+        if (try loopGuardTick(sch, slot, gen)) return true;
+        try gen.mtpDetachHead(slot.allocator, true);
+        slot.planner_plain_transition = true;
+        slot.mtp_plain_tick = true;
+        try runBatchedDecodeTick(sch, active);
+        return true;
+    }
+    gen.mtp_planner_owned = false;
+    gen.mtpRoundUntimed();
+    slot.planner_last_width = 255;
+    log.info("[mtp-planner] rows=1 action=release\n", .{});
+    return false;
 }
 
 /// Pure row bound for a speculative group: `headroom_now` (`ceiling - active`) already includes
@@ -372,13 +394,15 @@ fn groupMaxRows(xfm: *const Transformer) usize {
     return specGroupMaxRows(xfm.config.ssmCheckpointBytes(), prefillHeadroomNow(&xfm.config, 0), spec_live);
 }
 
-pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
+pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot, spent: usize) anyerror!bool {
     if (!Planner.enabled() or active.len == 0 or active.len > Planner.MAX_ROWS) return false;
     const xfm = active[0].model.transformer orelse return false;
     if ((xfm.qwen4Trunk() orelse return false).qwen4_mtp == null) return false;
+    const alone = active.len + spent == 1;
     if (active.len == 1) {
         const gen = if (active[0].legacy_gen) |*g| g else return false;
         if (!gen.mtp_planner_owned) return false;
+        if (alone and gen.mtp_serial_exit != .none) return plannerRelease(sch, active);
     }
     var rows: [Planner.MAX_ROWS]Planner.Row = undefined;
     const latency_ms: f32 = if (active.len > 8) std.math.floatMax(f32) else Planner.LATENCY_MS;
@@ -400,6 +424,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         rows[i] = .{ .history = &gen.mtp_planner_history, .cap = @intCast(cap), .latency_ms = latency_ms };
     }
     if (!has_mtp) return false;
+    if (alone) return plannerRelease(sch, active);
     if (active.len > 1 and active.len > groupMaxRows(xfm)) return false;
     if (active.len > 1) {
         var lenses: [Planner.MAX_ROWS]u32 = undefined;
@@ -436,9 +461,13 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
 
     var live: [Planner.MAX_ROWS]*Slot = undefined;
     var count: usize = 0;
+    var waiting = spent;
     for (active) |slot| {
         const gen = &slot.legacy_gen.?;
-        if (try loopGuardTick(sch, slot, gen)) continue;
+        if (try loopGuardTick(sch, slot, gen)) {
+            if (!slot.finished and !slot.cancelled.load(.acquire)) waiting += 1;
+            continue;
+        }
         if (try gen.checkStop()) {
             finishSlot(sch, slot, gen.finish_reason);
             continue;
@@ -466,7 +495,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         count += 1;
     }
     if (count != active.len) {
-        if (count > 0) try runDecodeTick(sch, live[0..count]);
+        if (count > 0) try runDecodeRows(sch, live[0..count], waiting);
         return true;
     }
     for (active, rows[0..active.len]) |slot, row| if (row.cap > 0) {

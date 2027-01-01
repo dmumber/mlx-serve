@@ -262,7 +262,7 @@ pub fn mtpRoundBegin(self: *Generator, allocator: std.mem.Allocator) !MtpRoundBe
     // A pinned depth is a measurement mode: every round drafts
     // exactly n and the controller never plans, so a seed must not be
     // applied (nor, at deinit, published).
-    if (self.mtp_ev_rounds == 0 and self.mtp_attempted == 0 and
+    if (self.mtp_ev_rounds == 0 and self.mtpSoloRounds() == 0 and
         mtpPinnedDepth() == null and
         (!group_planner.enabled() or !self.mtp_planner_owned))
     {

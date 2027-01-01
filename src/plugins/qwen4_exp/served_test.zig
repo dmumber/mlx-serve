@@ -33,6 +33,13 @@ const fixture = @import("fixture.zig");
 const lora = @import("../../sdk/weights/lora.zig");
 const Oracle = @import("oracle_test.zig").Oracle;
 
+const scheduler = @import("../../engines/mlx/scheduler.zig");
+const registry = @import("../../host/registry/registry.zig");
+const RequestSlot = @import("../../engines/mlx/slot.zig").Slot;
+const prefill_request = @import("../../engines/mlx/prefill.zig");
+const finish_request = @import("../../engines/mlx/finish.zig");
+const runDecodeTick = @import("../../engines/mlx/decode.zig").runDecodeTick;
+
 const testing = std.testing;
 const Array = mlx.mlx_array;
 
@@ -1781,5 +1788,289 @@ test "qwen4_exp served: load refuses stream_experts on a tensor split" {
         }
         try testing.expectEqual(abi.Verdict.Code.unsupported, why.code);
         try testing.expect(std.mem.indexOf(u8, why.why.slice(), "stream_experts") != null);
+    }
+}
+
+/// The scheduler's own prefill and decode ticks over a `Pair`, driven by the test.
+const Ticks = struct {
+    sch: scheduler.Scheduler = undefined,
+    entry: *registry.LoadedModel,
+    head: MtpHeadRef,
+    tok: Tokenizer,
+    clock: test_clock.Frozen,
+
+    fn open(p: *Pair) !*Ticks {
+        const a = testing.allocator;
+        const t = try a.create(Ticks);
+        errdefer a.destroy(t);
+        t.clock = test_clock.Frozen.init(testing.io);
+        t.sch.registry = try registry.ModelRegistry.init(a, testing.io, null, 4, 0, null);
+        t.entry = try t.sch.registry.registerStub("fixture", "/fixture", 1);
+        t.tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+        t.head = .{ .qwen4 = p.served.qwen4Trunk().? };
+        t.entry.config = &p.scfg;
+        t.entry.transformer = &p.served;
+        t.entry.tokenizer = &t.tok;
+        t.entry.state = .ready;
+        t.sch.allocator = a;
+        t.sch.io = t.clock.io();
+        t.sch.metrics = null;
+        @import("../../engines/mlx/cache/budget.zig").emptyQueues(&t.sch);
+        t.sch.gen_queue = .empty;
+        t.sch.max_concurrent = 4;
+        t.sch.boundary_depth = 0;
+        t.sch.decode_tick = null;
+        t.sch.hot_prefix_cache = null;
+        t.sch.valkey_tier = null;
+        t.sch.digest_mu = .init;
+        t.sch.hot_cache_digests = &.{};
+        t.sch.digest_residency = 0;
+        t.sch.resident_hot_cache_bytes = .init(0);
+        t.sch.reclaimable_hot_cache_bytes = .init(0);
+        t.sch.resident_live_kv_bytes = .init(0);
+        t.sch.shutdown = .init(false);
+        t.sch.budget_revise_sw = null;
+        t.sch.no_batched_decode = false;
+        t.sch.force_batched = false;
+        t.sch.gen_reserve_bytes = 0;
+        t.sch.inflight_generated_tokens = .init(0);
+        return t;
+    }
+
+    fn close(t: *Ticks) void {
+        t.entry.transformer = null;
+        t.entry.config = null;
+        t.entry.tokenizer = null;
+        t.sch.registry.deinit();
+        t.sch.cleanup_queue.deinit(testing.allocator);
+        testing.allocator.free(t.sch.hot_cache_digests);
+        t.tok.deinit();
+        testing.allocator.destroy(t);
+    }
+
+    fn start(t: *Ticks, prompt: []const u32, max_tokens: u32) !*RequestSlot {
+        const s = try RequestSlot.init(testing.allocator, t.sch.io, t.entry.config.?, .{
+            .model = t.entry,
+            .prompt_ids = prompt,
+            .sampling = .{ .temperature = 0 },
+            .eos_token_ids = &.{},
+            .max_tokens = max_tokens,
+            .enable_mtp = true,
+            .mtp = &t.head,
+        }, .dense);
+        errdefer s.deinit();
+        try prefill_request.runPrefill(&t.sch, s);
+        return s;
+    }
+
+    fn stop(s: *RequestSlot) void {
+        finish_request.releasePluginSlot(s);
+        s.deinit();
+    }
+
+    fn finish(t: *Ticks, s: *RequestSlot) !void {
+        var active = [_]*RequestSlot{s};
+        while (!s.finished) try runDecodeTick(&t.sch, &active);
+        try testing.expectEqual(null, s.error_code);
+    }
+};
+
+const lone_prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28, 40, 41, 3, 7 };
+const company_prompt = [_]u32{ 9, 4, 61, 2, 33, 8, 15, 70, 6, 21, 11, 5 };
+
+test "qwen4_exp served: a request alone again leaves the group planner, copies from its context and keeps its solo tokens" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    depth_bounds.active = .{ .min = 2, .max = 2 };
+    defer depth_bounds.active = .{};
+    const p = try Pair.openWith(.q4, 51, .{ .sign_head = true });
+    defer p.close();
+    const t = try Ticks.open(p);
+    defer t.close();
+
+    const alone = try t.start(&lone_prompt, 160);
+    defer Ticks.stop(alone);
+    try t.finish(alone);
+    const want = alone.legacy_gen.?.generated_ids.items;
+    try testing.expectEqual(@as(usize, 160), want.len);
+
+    const s = try t.start(&lone_prompt, 160);
+    defer Ticks.stop(s);
+    const gen = &s.legacy_gen.?;
+    var active = [_]*RequestSlot{ s, undefined };
+    for (0..3) |_| try runDecodeTick(&t.sch, active[0..1]);
+    var copied: u64 = 0;
+    // Company that runs out its budget, leaves between two rounds, and leaves with the hidden marked stale as a plain tick marks it.
+    for ([_]u32{ 9, 90, 90 }, [_]usize{ 32, 5, 5 }, [_]bool{ false, false, true }) |budget, ticks, stale| {
+        const company = try t.start(&company_prompt, budget);
+        active[1] = company;
+        for (0..ticks) |_| {
+            if (company.finished) break;
+            try runDecodeTick(&t.sch, &active);
+        }
+        try testing.expect(gen.mtp_planner_owned);
+        try testing.expectEqual(budget == 9, company.finished);
+        Ticks.stop(company);
+        if (stale) gen.mtp_hidden_stale = true;
+        copied = gen.mtp_lookup_rounds;
+        for (0..8) |_| try runDecodeTick(&t.sch, active[0..1]);
+        try testing.expect(!gen.mtp_planner_owned);
+        // The text right after the last departure repeats nothing yet; its copies are counted at the end.
+        if (!stale) try testing.expect(gen.mtp_lookup_rounds > copied);
+        try testing.expect(!s.finished);
+    }
+    try t.finish(s);
+    try testing.expect(gen.mtp_lookup_rounds > copied);
+    try testing.expectEqualSlices(u32, want, gen.generated_ids.items);
+}
+
+/// `grouped` ticks of `s` beside a second request, then `plain` more that leave its hidden stale.
+fn keepCompany(t: *Ticks, s: *RequestSlot, grouped: usize, plain: usize) !void {
+    const company = try t.start(&company_prompt, 300);
+    defer Ticks.stop(company);
+    var both = [_]*RequestSlot{ s, company };
+    for (0..grouped) |_| if (!s.finished) try runDecodeTick(&t.sch, &both);
+    company.allow_batch_mtp = false;
+    for (0..plain) |_| if (!s.finished) try runDecodeTick(&t.sch, &both);
+}
+
+test "qwen4_exp served: a request handed back with an open pipeline keeps its solo tokens, budget and stop" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    depth_bounds.active = .{ .min = 2, .max = 2 };
+    defer depth_bounds.active = .{};
+    const p = try Pair.openWith(.q4, 51, .{ .sign_head = true });
+    defer p.close();
+    const t = try Ticks.open(p);
+    defer t.close();
+    // Hand-back ticks that began with an open pipeline, and those that reached the end of the output by budget and by stop.
+    var open: usize = 0;
+    var caught_up: usize = 0;
+    var ended: [2]usize = .{ 0, 0 };
+    // The second prompt first writes its stop token ten tokens in.
+    for ([_][]const u32{ &lone_prompt, &.{ 13, 8, 35, 73, 67, 31, 48, 9, 28 } }) |prompt| for (1..14) |end| for ([_]bool{ false, true }) |by_stop| {
+        const alone = try t.start(prompt, 14);
+        defer Ticks.stop(alone);
+        try t.finish(alone);
+        const want = alone.out_buf.items;
+        if (by_stop and std.mem.indexOfScalar(u32, want, want[end]).? != end) continue;
+        for (0..3) |solo| for (0..4) |mode| {
+            const s = try t.start(prompt, if (by_stop) 60 else @intCast(end));
+            defer Ticks.stop(s);
+            const gen = &s.legacy_gen.?;
+            if (by_stop) {
+                testing.allocator.free(s.eos_token_ids);
+                s.eos_token_ids = try testing.allocator.dupe(u32, want[end .. end + 1]);
+                gen.eos_token_ids = s.eos_token_ids;
+            }
+            var active = [_]*RequestSlot{s};
+            for (0..solo) |_| if (!s.finished) try runDecodeTick(&t.sch, &active);
+            // A draft the solo rounds left costs the group its first tick.
+            if (!s.finished) try keepCompany(t, s, if (solo == 0) 1 else 2, mode % 3);
+            if (!s.finished and gen.mtp_planner_owned) {
+                try testing.expect(gen.mtp_pre_draft == null);
+                if (mode == 3) {
+                    _ = try gen.seedPendingLogits(s.allocator);
+                    open += 1;
+                }
+                const stale = gen.mtp_hidden_stale;
+                const rounds = gen.mtp_attempted + gen.mtp_lookup_rounds;
+                try runDecodeTick(&t.sch, &active);
+                // No round drafts from a hidden the plain ticks left behind.
+                if (stale) {
+                    caught_up += 1;
+                    try testing.expectEqual(rounds, gen.mtp_attempted + gen.mtp_lookup_rounds);
+                }
+                if (s.finished) ended[@intFromBool(by_stop)] += 1 else {
+                    // One catch-up step is all the planner keeps it for.
+                    if (stale) try runDecodeTick(&t.sch, &active);
+                    try testing.expect(!gen.mtp_planner_owned);
+                }
+            }
+            try t.finish(s);
+            try testing.expectEqualSlices(u32, want[0..end], s.out_buf.items);
+        };
+    };
+    try testing.expect(open > 0 and caught_up > 0 and ended[0] > 0 and ended[1] > 0);
+}
+
+test "qwen4_exp served: a request forced in company keeps its group while both run, then each is handed back alone" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    depth_bounds.active = .{ .min = 2, .max = 2 };
+    defer depth_bounds.active = .{};
+    const p = try Pair.openWith(.q4, 51, .{ .sign_head = true });
+    defer p.close();
+    const t = try Ticks.open(p);
+    defer t.close();
+    var bounds: [2]@import("../../sdk/request/forced.zig").ThinkBound = @splat(.{ .budget = 1, .count = 1, .opener_id = null, .closer_id = 6, .forced = &.{ 5, 6 }, .in_think = true });
+    const alone = try t.start(&lone_prompt, 80);
+    defer Ticks.stop(alone);
+    const s = try t.start(&lone_prompt, 80);
+    defer Ticks.stop(s);
+    const company = try t.start(&company_prompt, 300);
+    defer Ticks.stop(company);
+    var both = [_]*RequestSlot{ s, company };
+    for ([_][]*RequestSlot{ @constCast(&[_]*RequestSlot{alone}), &both }, &bounds) |active, *bound| {
+        const gen = &active[0].legacy_gen.?;
+        while (gen.completion_tokens < 12) try runDecodeTick(&t.sch, active);
+        try testing.expectEqual(active.len == 2, gen.mtp_planner_owned);
+        bound.cursor = gen.generated_ids.items.len;
+        gen.sampling.think_bound = bound;
+        for (0..6) |_| {
+            try runDecodeTick(&t.sch, active);
+            try testing.expect(bound.fired);
+            for (active) |r| try testing.expect(!r.finished and r.legacy_gen.?.mtp_planner_owned == (active.len == 2));
+        }
+    }
+    const gen = &s.legacy_gen.?;
+    const rounds = gen.mtp_attempted + gen.mtp_lookup_rounds;
+    try t.finish(alone);
+    try t.finish(s);
+    try testing.expect(!gen.mtp_planner_owned);
+    try testing.expect(gen.mtp_attempted + gen.mtp_lookup_rounds > rounds);
+    try testing.expectEqualSlices(u32, alone.out_buf.items, s.out_buf.items);
+    const left = &company.legacy_gen.?;
+    for (0..2) |_| try runDecodeTick(&t.sch, both[1..]);
+    try testing.expect(!left.mtp_planner_owned);
+
+    // Company that writes its last token ahead of the round leaves the other alone within that tick.
+    const brief = try t.start(&lone_prompt, 80);
+    defer Ticks.stop(brief);
+    both[0] = brief;
+    for (0..5) |_| try runDecodeTick(&t.sch, &both);
+    try testing.expect(left.mtp_planner_owned);
+    const last = &brief.legacy_gen.?;
+    last.max_tokens = last.completion_tokens + 1;
+    brief.max_tokens = last.max_tokens;
+    try runDecodeTick(&t.sch, &both);
+    try testing.expect(brief.finished and !company.finished and !left.mtp_planner_owned);
+}
+
+test "qwen4_exp served: group rounds neither publish an acceptance seed nor cost a handed-back request its own" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    defer depth_bounds.active = .{};
+    const p = try Pair.openWith(.q4, 51, .{ .sign_head = true });
+    defer p.close();
+    const t = try Ticks.open(p);
+    defer t.close();
+    const seed: @TypeOf(t.head.evSeed().?.accept) = @splat(0.25);
+    // Joined from the start, and after two rounds alone: too few to publish.
+    for ([_]usize{ 0, 2 }) |solo| {
+        t.head.setEvSeed(seed, 3);
+        {
+            depth_bounds.active = .{};
+            const s = try t.start(&lone_prompt, 160);
+            defer Ticks.stop(s);
+            const gen = &s.legacy_gen.?;
+            var active = [_]*RequestSlot{s};
+            for (0..solo) |_| try runDecodeTick(&t.sch, &active);
+            depth_bounds.active = .{ .min = 2, .max = 2 };
+            try keepCompany(t, s, 20, 0);
+            try testing.expect(gen.mtp_attempted >= 8);
+            depth_bounds.active = .{};
+            try runDecodeTick(&t.sch, &active);
+            try testing.expect(!gen.mtp_planner_owned);
+            try testing.expect(gen.mtp_ev_rounds >= @TypeOf(gen.*).MTP_EV_WARMUP_ROUNDS);
+            try testing.expectEqual(0.25, gen.mtp_ev_accept[7]);
+        }
+        try testing.expectEqualSlices(f32, &seed, &t.head.evSeed().?.accept);
     }
 }

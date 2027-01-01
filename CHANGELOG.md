@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A reply gets its full speed back after another request overlaps it.** On Qwen4 and Qwen3.8 Flash-Next, the one still writing copies from its prompt again as soon as it is alone.
+
 ## v27.1.1 — Bigger models. Faster answers.
 
 ![MLX-Serve v27.1.1 — Panda holding sushi and a wave. Qwen4 35B on a 24 GB Mac, HY4.1 Flash on a 96 GB Mac. Sushi is back. Meet Splash.](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v27.1.1/banner.png)

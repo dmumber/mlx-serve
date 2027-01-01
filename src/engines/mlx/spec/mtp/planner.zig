@@ -49,6 +49,11 @@ pub fn mtpPlannerObserve(self: *Generator, observed: u32, accepted: u32) void {
     if (!self.warm) self.xfm.mtp_group_calibration.observe(observed, @min(observed, accepted), self.mtp_planner_probes);
 }
 
+/// Head rounds this request ran on its own plan: a group round teaches the planner's history, never `mtp_ev_accept`.
+pub fn mtpSoloRounds(self: *const Generator) u64 {
+    return self.mtp_attempted -| self.mtp_planner_spec_rounds;
+}
+
 pub fn mtpRoundPlan(self: *Generator) MtpRoundPlan {
     if (group_planner.enabled()) if (self.mtp_planner_width) |width| {
         return .{ .m_lo = width, .m_hi = width, .tau_ln = 0 };

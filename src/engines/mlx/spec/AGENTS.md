@@ -44,6 +44,7 @@ PLD (prompt lookup), the Gemma drafter, DFlash / DSpark, MTP, native plugin draf
 - **Drafts shortlist on a coarse lm_head and re-score exactly** (`buildRerankCoarse`, `rerankShortlist`, from the MIXER's output): greedy takes the argmax, sampled a q over the exact top-32.
 - **A depth's proposal is resolved in ONE place** (`mtpDraftSampling(step)`): the greedy tail samples depth 0 and argmaxes the rest with a one-hot q. A chain carrying q drafts `[1]` ids at every depth, because the accept graphs concatenate them.
 - **Group lanes draft as rows of ONE head forward** (`mtp.forwardLanes`) and verify as ONE `[N, S]` trunk forward (`mtpSubGroupPlan`); past the crowd threshold slots decode plain. Qwen4 bypasses both and runs one full-group pass (`runBatchedMtpHeadTick`).
+- **A request the Qwen4 group planner took goes back to solo rounds once alone** (`plannerRelease`), after one plain step when its hidden is stale; a neighbour whose guard spent the tick is still company; only its solo rounds count as acceptance (`mtpSoloRounds`).
 - **A group's sampled accept is ONE filtered block** (`mtpGroupSampledAccept`; one shared sampler, no seeded row); a padded verify row reads `1+m` rows.
 
 ## DFlash and DSpark

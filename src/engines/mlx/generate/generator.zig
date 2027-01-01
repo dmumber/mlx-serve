@@ -649,7 +649,7 @@ pub const Generator = struct {
         self.xfm.discardDeferredPle(&self.ctx);
         plugin_settle.release(self.xfm, &self.ctx);
         for (&self.ssm_lag) |*lag| lag.deinit(self.xfm.allocator);
-        if (group_planner.enabled() and self.mtp_planner_owned) log.info("[mtp-planner-stats] tokens={d} plain={d} prime={d} spec={d} probes={d} max_gap_ms={d:.2} recovery={d}\n", .{ self.completion_tokens, self.mtp_planner_plain_ticks, self.mtp_planner_prime_ticks, self.mtp_planner_spec_rounds, self.mtp_planner_probes, self.mtp_planner_max_gap_ms, self.mtp_planner_recovery.rounds });
+        if (group_planner.enabled() and self.mtp_planner_plain_ticks + self.mtp_planner_prime_ticks + self.mtp_planner_spec_rounds > 0) log.info("[mtp-planner-stats] tokens={d} plain={d} prime={d} spec={d} probes={d} max_gap_ms={d:.2} recovery={d}\n", .{ self.completion_tokens, self.mtp_planner_plain_ticks, self.mtp_planner_prime_ticks, self.mtp_planner_spec_rounds, self.mtp_planner_probes, self.mtp_planner_max_gap_ms, self.mtp_planner_recovery.rounds });
         if (self.last_logprob) |*lp| {
             allocator.free(lp.top_logprobs);
         }
@@ -729,7 +729,7 @@ pub const Generator = struct {
             // is not one the controller chose — publishing it would hand a
             // later ordinary request a diagnostic's numbers.
             if (mtpPinnedDepth() == null and
-                !self.spec_disabled_runtime and self.mtp_attempted >= 8 and
+                !self.spec_disabled_runtime and self.mtpSoloRounds() >= 8 and
                 (!group_planner.enabled() or !self.mtp_planner_owned))
             {
                 head.setEvSeed(self.mtp_ev_accept, self.mtp_ev_m_lo_prev);
@@ -1008,6 +1008,7 @@ pub const Generator = struct {
     pub const mtpDepthPolicy = @import("../spec/mtp/ev_plan.zig").mtpDepthPolicy;
     pub const mtpBasePlan = @import("../spec/mtp/ev_plan.zig").mtpBasePlan;
     pub const mtpEvPlanSrc = @import("../spec/mtp/ev_plan.zig").mtpEvPlanSrc;
+    pub const mtpSoloRounds = @import("../spec/mtp/planner.zig").mtpSoloRounds;
     pub const mtpEvObserve = @import("../spec/mtp/ev_plan.zig").mtpEvObserve;
     pub const mtpChainLogConf = @import("../spec/mtp/ev_plan.zig").mtpChainLogConf;
     pub const MtpTrace = @import("../spec/mtp/trace.zig").MtpTrace;

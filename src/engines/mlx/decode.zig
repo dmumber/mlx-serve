@@ -97,6 +97,11 @@ fn prepareSpeechSteps(active: []*Slot) void {
 }
 
 pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
+    return runDecodeRows(sch, active, 0);
+}
+
+/// `spent` counts the running requests whose own guard already used this tick: company, though not in `active`.
+pub fn runDecodeRows(sch: *Scheduler, active: []*Slot, spent: usize) !void {
     keep_awake.tick(sch.io, active.len);
     if (active.len == 0) return;
 
@@ -122,7 +127,7 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
             slot.planner_plain_transition = false;
             slot.planner_force_plain = false;
         };
-        if (try tryPlannerTick(sch, active)) return;
+        if (try tryPlannerTick(sch, active, spent)) return;
         for (active) |slot| if (slot.legacy_gen) |*gen| {
             if (gen.mtp_planner_owned) slot.planner_force_plain = true;
         };
